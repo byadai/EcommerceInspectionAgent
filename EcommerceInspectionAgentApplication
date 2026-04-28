@@ -1,0 +1,328 @@
+// File: EcommerceInspectionAgentApplication.java
+// Spring Boot 单文件示例（可拆分为多文件项目）
+// 功能：电商运营自动化巡检 Agent（Crawler + Rule Engine + API Executor）
+
+package com.example.agent;
+
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.http.*;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+@SpringBootApplication
+@EnableScheduling
+public class EcommerceInspectionAgentApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(EcommerceInspectionAgentApplication.class, args);
+    }
+}
+
+/* =========================================================
+   启动初始化数据
+   ========================================================= */
+@Component
+class InitRunner implements CommandLineRunner {
+
+    private final BaselineRepository baselineRepository;
+
+    public InitRunner(BaselineRepository baselineRepository) {
+        this.baselineRepository = baselineRepository;
+    }
+
+    @Override
+    public void run(String... args) {
+        baselineRepository.save(new BaselineSku(
+                "SKU1001",
+                new BigDecimal("399.00"),
+                50,
+                "https://img.brand.com/sku1001.jpg"
+        ));
+
+        baselineRepository.save(new BaselineSku(
+                "SKU1002",
+                new BigDecimal("599.00"),
+                20,
+                "https://img.brand.com/sku1002.jpg"
+        ));
+
+        System.out.println(">>> 基准数据初始化完成");
+    }
+}
+
+/* =========================================================
+   定时任务：7x24 自动巡检
+   ========================================================= */
+@Component
+class InspectionScheduler {
+
+    private final InspectionService inspectionService;
+
+    public InspectionScheduler(InspectionService inspectionService) {
+        this.inspectionService = inspectionService;
+    }
+
+    // 每60秒执行一次（演示）
+    @Scheduled(fixedDelay = 60000)
+    public void run() {
+        inspectionService.inspectAll();
+    }
+}
+
+/* =========================================================
+   主流程服务
+   ========================================================= */
+@Service
+class InspectionService {
+
+    private final BaselineRepository baselineRepository;
+    private final CrawlerService crawlerService;
+    private final RuleEngineService ruleEngineService;
+    private final CmsRepairService cmsRepairService;
+
+    public InspectionService(BaselineRepository baselineRepository,
+                             CrawlerService crawlerService,
+                             RuleEngineService ruleEngineService,
+                             CmsRepairService cmsRepairService) {
+        this.baselineRepository = baselineRepository;
+        this.crawlerService = crawlerService;
+        this.ruleEngineService = ruleEngineService;
+        this.cmsRepairService = cmsRepairService;
+    }
+
+    public void inspectAll() {
+        System.out.println("\n==============================");
+        System.out.println("开始巡检：" + LocalDateTime.now());
+
+        List<BaselineSku> skus = baselineRepository.findAll();
+
+        for (BaselineSku baseline : skus) {
+
+            // Step1 感知：抓取线上商品页
+            LiveSkuData live = crawlerService.fetchSkuPage(baseline.getSkuId());
+
+            // Step2 决策：规则判断
+            List<Alert> alerts = ruleEngineService.check(baseline, live);
+
+            // Step3 执行
+            for (Alert alert : alerts) {
+                System.out.println(alert);
+
+                if (alert.getType() == AlertType.MAIN_IMAGE_MISSING) {
+                    cmsRepairService.fixMainImage(
+                            baseline.getSkuId(),
+                            baseline.getMainImageUrl()
+                    );
+                }
+            }
+        }
+
+        System.out.println("巡检结束");
+        System.out.println("==============================");
+    }
+}
+
+/* =========================================================
+   Crawler：采集线上商品页关键字段
+   ========================================================= */
+@Service
+class CrawlerService {
+
+    public LiveSkuData fetchSkuPage(String skuId) {
+
+        // 实际项目中可使用：
+        // Jsoup / Selenium / Playwright / 内部商品API
+
+        // 这里模拟线上数据异常
+        if ("SKU1001".equals(skuId)) {
+            return new LiveSkuData(
+                    skuId,
+                    new BigDecimal("299.00"), // 异常价格
+                    55,                       // 超卖风险
+                    ""                        // 主图缺失
+            );
+        }
+
+        return new LiveSkuData(
+                skuId,
+                new BigDecimal("599.00"),
+                15,
+                "https://img.brand.com/sku1002.jpg"
+        );
+    }
+}
+
+/* =========================================================
+   Rule Engine：规则引擎
+   ========================================================= */
+@Service
+class RuleEngineService {
+
+    public List<Alert> check(BaselineSku baseline, LiveSkuData live) {
+
+        List<Alert> alerts = new ArrayList<>();
+
+        // 价格异常
+        if (baseline.getPrice().compareTo(live.getPrice()) != 0) {
+            alerts.add(new Alert(
+                    baseline.getSkuId(),
+                    AlertType.PRICE_ERROR,
+                    "价格异常：基准价=" + baseline.getPrice()
+                            + "，线上价=" + live.getPrice()
+            ));
+        }
+
+        // 超卖风险：线上库存 > 基准库存
+        if (live.getStock() > baseline.getStock()) {
+            alerts.add(new Alert(
+                    baseline.getSkuId(),
+                    AlertType.OVERSELL_RISK,
+                    "库存超卖风险：线上库存=" + live.getStock()
+                            + "，基准库存=" + baseline.getStock()
+            ));
+        }
+
+        // 主图缺失
+        if (live.getMainImageUrl() == null || live.getMainImageUrl().isBlank()) {
+            alerts.add(new Alert(
+                    baseline.getSkuId(),
+                    AlertType.MAIN_IMAGE_MISSING,
+                    "主图缺失，可自动修复"
+            ));
+        }
+
+        return alerts;
+    }
+}
+
+/* =========================================================
+   执行层：调用 CMS 接口自动修复
+   ========================================================= */
+@Service
+class CmsRepairService {
+
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    public void fixMainImage(String skuId, String imageUrl) {
+
+        // 实际环境替换内部CMS地址
+        String url = "http://internal-cms/api/product/image/update";
+
+        Map<String, Object> body = new HashMap<>();
+        body.put("skuId", skuId);
+        body.put("mainImage", imageUrl);
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+
+        HttpEntity<Map<String, Object>> entity =
+                new HttpEntity<>(body, headers);
+
+        try {
+            // 演示环境可注释掉
+            // restTemplate.postForEntity(url, entity, String.class);
+
+            System.out.println(">>> 已自动修复 SKU=" + skuId + " 主图");
+        } catch (Exception e) {
+            System.out.println(">>> CMS修复失败：" + e.getMessage());
+        }
+    }
+}
+
+/* =========================================================
+   Repository（模拟数据库）
+   ========================================================= */
+@Component
+class BaselineRepository {
+
+    private final Map<String, BaselineSku> db = new ConcurrentHashMap<>();
+
+    public void save(BaselineSku sku) {
+        db.put(sku.getSkuId(), sku);
+    }
+
+    public List<BaselineSku> findAll() {
+        return new ArrayList<>(db.values());
+    }
+}
+
+/* =========================================================
+   实体类
+   ========================================================= */
+class BaselineSku {
+
+    private String skuId;
+    private BigDecimal price;
+    private int stock;
+    private String mainImageUrl;
+
+    public BaselineSku(String skuId, BigDecimal price, int stock, String mainImageUrl) {
+        this.skuId = skuId;
+        this.price = price;
+        this.stock = stock;
+        this.mainImageUrl = mainImageUrl;
+    }
+
+    public String getSkuId() { return skuId; }
+    public BigDecimal getPrice() { return price; }
+    public int getStock() { return stock; }
+    public String getMainImageUrl() { return mainImageUrl; }
+}
+
+class LiveSkuData {
+
+    private String skuId;
+    private BigDecimal price;
+    private int stock;
+    private String mainImageUrl;
+
+    public LiveSkuData(String skuId, BigDecimal price, int stock, String mainImageUrl) {
+        this.skuId = skuId;
+        this.price = price;
+        this.stock = stock;
+        this.mainImageUrl = mainImageUrl;
+    }
+
+    public String getSkuId() { return skuId; }
+    public BigDecimal getPrice() { return price; }
+    public int getStock() { return stock; }
+    public String getMainImageUrl() { return mainImageUrl; }
+}
+
+class Alert {
+
+    private String skuId;
+    private AlertType type;
+    private String message;
+
+    public Alert(String skuId, AlertType type, String message) {
+        this.skuId = skuId;
+        this.type = type;
+        this.message = message;
+    }
+
+    public AlertType getType() { return type; }
+
+    @Override
+    public String toString() {
+        return "[告警] SKU=" + skuId +
+                " 类型=" + type +
+                " 内容=" + message;
+    }
+}
+
+enum AlertType {
+    PRICE_ERROR,
+    OVERSELL_RISK,
+    MAIN_IMAGE_MISSING
+}
